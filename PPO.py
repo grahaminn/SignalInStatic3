@@ -27,6 +27,28 @@ class ActorCritic(nn.Module):
         return self.actor(hidden), self.critic(hidden).squeeze(-1)
 
 
+class EnsembleActorCritic(ActorCritic):
+    """Keep the original actor and first critic. Give each extra critic its own features."""
+
+    def __init__(self, env: ImageEnvironment, n_critics: int) -> None:
+        super().__init__(env)
+        self.extra_critics = nn.ModuleList()
+        # Preserve the baseline RNG stream for minibatch shuffling.
+        with torch.random.fork_rng(devices=[]):
+            for _ in range(n_critics - 1):
+                output = nn.Linear(8, 1)
+                nn.init.zeros_(output.weight)
+                nn.init.zeros_(output.bias)
+                self.extra_critics.append(nn.Sequential(
+                    nn.Conv2d(env.state_shape[0], 4, kernel_size=3), nn.ReLU(), nn.Flatten(),
+                    nn.Linear(4 * (env.h - 2) * (env.w - 2), 8), nn.ReLU(), output,
+                ))
+
+    def forward(self, images: Tensor) -> tuple[Tensor, Tensor]:
+        logits, first = super().forward(images)
+        return logits, torch.cat([first[:, None], *(net(images) for net in self.extra_critics)], dim=1)
+
+
 def advantages(rewards: list[float], ends: list[bool], values: list[float],
                bootstrap: float, gamma: float, gae_lambda: float) -> list[float]:
     """Generalised advantage estimates. Never carry credit across a reset."""
@@ -50,7 +72,7 @@ class PPOAgent(StateActionCoverage):
                  learning_rate: float = 0.001, learning_starts: int = 10_000,
                  rollout_steps: int = 512, batch_size: int = 128, epochs: int = 6,
                  gae_lambda: float = 0.95, clip: float = 0.2, entropy_coef: float = 0.001,
-                 device: str | torch.device = "cpu") -> None:
+                 device: str | torch.device = "cpu", n_critics: int = 1) -> None:
         if min(rollout_steps, batch_size, epochs) < 1 or learning_starts < 0:
             raise ValueError("Invalid rollout, batch, epoch or warm-up length")
         self.env = env
@@ -64,7 +86,11 @@ class PPOAgent(StateActionCoverage):
         self.entropy_coef = entropy_coef
         self.device = torch.device(device)
         torch.manual_seed(seed)
-        self.network = ActorCritic(env).to(self.device)
+        if n_critics < 1:
+            raise ValueError("At least one critic is required")
+        self.n_critics = n_critics
+        self.network = (ActorCritic(env) if n_critics == 1
+                        else EnsembleActorCritic(env, n_critics)).to(self.device)
         self.optimizer = torch.optim.Adam(self.network.parameters(), lr=learning_rate)
         self.warmup_rng = np.random.RandomState(73_291 + seed)
         self.rng = np.random.default_rng(seed)
@@ -85,7 +111,9 @@ class PPOAgent(StateActionCoverage):
                 ratio = (selected - old_logp[idx]).exp()
                 clipped = ratio.clamp(1 - self.clip, 1 + self.clip)
                 policy_loss = -torch.minimum(ratio * adv[idx], clipped * adv[idx]).mean()
-                value_loss = (values - targets[idx]).square().mean()
+                # Each critic fits the same return target. Average losses across critics.
+                expected = targets[idx] if self.n_critics == 1 else targets[idx, None]
+                value_loss = (values - expected).square().mean()
                 entropy = -(logp.exp() * logp).sum(dim=1).mean()
                 loss = policy_loss + 0.5 * value_loss - self.entropy_coef * entropy
                 self.optimizer.zero_grad()
@@ -108,6 +136,8 @@ class PPOAgent(StateActionCoverage):
                 logits, values = self.network(self.images)
                 logp = logits.log_softmax(dim=1)
                 cdf = logp.exp().cpu().numpy().cumsum(axis=1)
+                if self.n_critics > 1:
+                    values = values.mean(dim=1)
                 estimates = values.cpu().tolist()
             states: list[int] = []
             actions: list[int] = []
